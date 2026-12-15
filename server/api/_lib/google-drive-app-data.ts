@@ -1,7 +1,28 @@
-import type { drive_v3 } from '@googleapis/drive'
 import type { ShowHistory, WatchHistory } from '../../../src/lib/watch-history'
 import { parseShowHistory } from '../../../src/lib/watch-history'
 import { tmdb } from './tmdb'
+
+interface DriveFile {
+  id?: string
+  name?: string
+  appProperties?: Record<string, string>
+}
+
+const driveApi = 'https://www.googleapis.com/drive/v3'
+const driveUploadApi = 'https://www.googleapis.com/upload/drive/v3'
+
+async function driveFetch(accessToken: string, url: string, init: RequestInit = {}) {
+  const response = await fetch(url, {
+    ...init,
+    headers: {
+      authorization: `Bearer ${accessToken}`,
+      ...init.headers,
+    },
+  })
+  if (!response.ok)
+    throw new Error(`Google Drive request failed (${response.status}): ${await response.text()}`)
+  return response
+}
 
 // Serializes account writes within one server process, including imports.
 // Multi-instance deployments need a shared account-scoped lock.
@@ -19,29 +40,57 @@ export async function withHistoryLock<T>(userId: string, action: () => Promise<T
   }
 }
 
-export async function listAppDataFiles(googleDrive: drive_v3.Drive, q: string) {
-  const files: drive_v3.Schema$File[] = []
+export async function listAppDataFiles(accessToken: string, q: string) {
+  const files: DriveFile[] = []
   let pageToken: string | undefined
   do {
-    const result = await googleDrive.files.list({
+    const params = new URLSearchParams({
       spaces: 'appDataFolder',
       q: `trashed = false and (${q})`,
       fields: 'nextPageToken,files(id,name,appProperties)',
-      pageSize: 1000,
-      pageToken,
+      pageSize: '1000',
     })
-    files.push(...result.data.files ?? [])
-    pageToken = result.data.nextPageToken ?? undefined
+    if (pageToken)
+      params.set('pageToken', pageToken)
+    const response = await driveFetch(accessToken, `${driveApi}/files?${params}`)
+    const result = await response.json() as { files?: DriveFile[], nextPageToken?: string }
+    files.push(...result.files ?? [])
+    pageToken = result.nextPageToken ?? undefined
   } while (pageToken)
   return files
 }
 
-export function createGoogleDriveAppDataStore(googleDrive: drive_v3.Drive, userId: string) {
-  const showFiles = new Map<number, drive_v3.Schema$File | undefined>()
+async function uploadShowFile(accessToken: string, fileId: string | undefined, metadata: Record<string, unknown>, body: string) {
+  const boundary = `seasoned-${crypto.randomUUID()}`
+  const multipart = [
+    `--${boundary}`,
+    'Content-Type: application/json; charset=UTF-8',
+    '',
+    JSON.stringify(metadata),
+    `--${boundary}`,
+    'Content-Type: application/json',
+    '',
+    body,
+    `--${boundary}--`,
+    '',
+  ].join('\r\n')
+  const url = fileId
+    ? `${driveUploadApi}/files/${encodeURIComponent(fileId)}?uploadType=multipart&fields=id`
+    : `${driveUploadApi}/files?uploadType=multipart&fields=id`
+  const response = await driveFetch(accessToken, url, {
+    method: fileId ? 'PATCH' : 'POST',
+    headers: { 'content-type': `multipart/related; boundary=${boundary}` },
+    body: multipart,
+  })
+  return await response.json() as DriveFile
+}
+
+export function createGoogleDriveAppDataStore(accessToken: string, userId: string) {
+  const showFiles = new Map<number, DriveFile | undefined>()
   async function findShow(tvShowId: number) {
     if (showFiles.has(tvShowId))
       return showFiles.get(tvShowId)
-    const files = await listAppDataFiles(googleDrive, `name = 'show-${tvShowId}.json'`)
+    const files = await listAppDataFiles(accessToken, `name = 'show-${tvShowId}.json'`)
     if (files.length > 1)
       throw new Error(`Multiple history files found for show ${tvShowId}.`)
     showFiles.set(tvShowId, files[0])
@@ -52,9 +101,9 @@ export function createGoogleDriveAppDataStore(googleDrive: drive_v3.Drive, userI
     const file = await findShow(tvShowId)
     if (!file)
       return { version: 2, seasons: {} }
-    const result = await googleDrive.files.get({ fileId: file.id!, alt: 'media' }, { responseType: 'json' })
+    const response = await driveFetch(accessToken, `${driveApi}/files/${encodeURIComponent(file.id!)}?alt=media`)
     // Invalid data is an error, never an empty history that a later save can overwrite.
-    return parseShowHistory(result.data)
+    return parseShowHistory(await response.json())
   }
 
   async function writeShow(tvShowId: number, value: ShowHistory) {
@@ -64,19 +113,18 @@ export function createGoogleDriveAppDataStore(googleDrive: drive_v3.Drive, userI
     const specials = new Set(details.seasons.filter(s => s.season_number === 0).map(s => String(s.id)))
     const count = Object.entries(show.seasons).reduce((sum, [id, episodes]) => sum + (specials.has(id) ? 0 : episodes.length), 0)
     const total = Object.values(show.seasons).reduce((sum, episodes) => sum + episodes.length, 0)
-    const requestBody = { appProperties: { kind: 'seasoned-show-v2', tvShowId: String(tvShowId), watchedCount: String(count), totalCount: String(total) } }
-    const media = { mimeType: 'application/json', body: JSON.stringify(show) }
+    const metadata = { appProperties: { kind: 'seasoned-show-v2', tvShowId: String(tvShowId), watchedCount: String(count), totalCount: String(total) } }
     if (file) {
-      await googleDrive.files.update({ fileId: file.id!, requestBody, media })
+      await uploadShowFile(accessToken, file.id!, metadata, JSON.stringify(show))
     }
     else {
-      const result = await googleDrive.files.create({ requestBody: { ...requestBody, name: `show-${tvShowId}.json`, parents: ['appDataFolder'] }, media, fields: 'id' })
-      showFiles.set(tvShowId, { id: result.data.id })
+      const result = await uploadShowFile(accessToken, undefined, { ...metadata, name: `show-${tvShowId}.json`, parents: ['appDataFolder'] }, JSON.stringify(show))
+      showFiles.set(tvShowId, { id: result.id })
     }
   }
 
   async function listShows() {
-    const files = await listAppDataFiles(googleDrive, 'appProperties has { key=\'kind\' and value=\'seasoned-show-v2\' }')
+    const files = await listAppDataFiles(accessToken, 'appProperties has { key=\'kind\' and value=\'seasoned-show-v2\' }')
     return files.map(file => ({
       tvShowId: Number(file.appProperties!.tvShowId),
       watchedCount: Number(file.appProperties!.watchedCount),
